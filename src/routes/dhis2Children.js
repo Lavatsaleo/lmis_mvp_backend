@@ -271,6 +271,8 @@ router.get("/export.csv", async (req, res) => {
       action: "CHILDREN_EXPORTED",
       targetType: "IMPLEMENTATION",
       target: { id: req.query.implementationId || req.user.implementationId || "all", name: "DHIS2 children" },
+      // The country exported (not the Super Admin's own), so the entry shows in that country's audit log.
+      implementationId: (req.user.role === "SUPER_ADMIN" ? req.query.implementationId : req.user.implementationId) || null,
       details: { level: visitsLevel ? "visits" : "children", children: children.length, filters: { ...req.query, q: req.query.q ? "(search)" : undefined } },
     });
     res.setHeader("Content-Type", "text/csv; charset=utf-8");

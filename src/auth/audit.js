@@ -15,7 +15,9 @@ async function audit(req, { action, target = null, targetType = null, implementa
         targetType: targetType || (target ? "USER" : null),
         targetId: target?.id || null,
         targetLabel: target ? String(target.email || target.name || target.code || target.id).slice(0, 191) : null,
-        implementationId: implementationId || target?.implementationId || who?.implementationId || null,
+        // Falls back to the actor's own country, except for a Super Admin: they act
+        // for every country, so their own country says nothing about the record.
+        implementationId: implementationId || target?.implementationId || (who?.role !== "SUPER_ADMIN" ? who?.implementationId : null) || null,
         details: details || undefined,
         ipAddress: req ? clientIp(req) : null,
       },
