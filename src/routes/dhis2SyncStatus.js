@@ -35,10 +35,15 @@ const fail = (res, err) => {
   return res.status(500).json({ message: "Server error", error: String(err.message || err) });
 };
 
-function implId(req, res) {
-  const id = adminImplementationId(req, req.body?.implementationId);
+async function implId(req, res) {
+  let id = adminImplementationId(req, req.body?.implementationId);
+  // A Super Admin who did not name a country: the only one using DHIS2 programs.
+  if (!id && req.user?.role === "SUPER_ADMIN") {
+    const using = await prisma.dhis2TrackerProgram.findMany({ distinct: ["implementationId"], select: { implementationId: true } });
+    if (using.length === 1) id = using[0].implementationId;
+  }
   if (!id || id === "__none__") {
-    res.status(400).json({ message: "implementationId is required" });
+    res.status(400).json({ message: "Choose a country (implementationId is required)" });
     return null;
   }
   if (!canAdministerImplementation(req.user, id)) {
@@ -146,7 +151,7 @@ const finish = (stats) => ({
 // ---------------------------------------------------------------------------
 router.get("/sites", async (req, res) => {
   try {
-    const id = implId(req, res);
+    const id = await implId(req, res);
     if (!id) return;
     const days = Math.min(90, Math.max(7, Number(req.query.days) || 30));
     const configured = client.isConfigured();
@@ -245,7 +250,7 @@ router.get("/sites", async (req, res) => {
 // ---------------------------------------------------------------------------
 router.get("/sites/:orgUnit/log", async (req, res) => {
   try {
-    const id = implId(req, res);
+    const id = await implId(req, res);
     if (!id) return;
     const orgUnit = String(req.params.orgUnit);
     if (!UID.test(orgUnit)) return res.status(400).json({ message: "Not a valid DHIS2 org unit id" });
