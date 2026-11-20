@@ -19,6 +19,7 @@ const {
 const { requireAuth } = require("../middleware/auth");
 const { loginPerAccountLimiter, loginPerIpLimiter } = require("../middleware/rateLimit");
 const { audit } = require("../auth/audit");
+const { permissionRole } = require("../auth/access");
 
 const router = express.Router();
 
@@ -45,7 +46,11 @@ function buildUserResponse(user) {
     id: user.id,
     email: user.email,
     fullName: user.fullName,
-    role: user.role,
+    // The role the apps act on (a logistics manager works as a warehouse
+    // officer, a programme manager / officer as a viewer); accountRole is the
+    // account's own role, for display. Same as /api/me.
+    role: permissionRole(user.role),
+    accountRole: user.role,
     facilityId: user.facilityId,
     implementationId: user.implementationId || null,
     // The apps send the user to a change-password screen first when true.

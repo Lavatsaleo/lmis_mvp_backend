@@ -27,10 +27,13 @@ const labelRoutes = require("./routes/labels");
 const dhis2Routes = require("./routes/dhis2");
 const dhis2ChildrenRoutes = require("./routes/dhis2Children");
 const dhis2SyncStatusRoutes = require("./routes/dhis2SyncStatus");
+const samplesRoutes = require("./routes/samples");
 const dhis2Sync = require("./dhis2/sync");
 
 // ✅ ADD THIS (new)
 const dashboardRoutes = require("./routes/dashboard");
+// Dashboard sections a viewer / programme manager / officer may be limited to.
+const { requireSection, dashboardSections } = require("./middleware/sections");
 
 const app = express();
 
@@ -52,29 +55,30 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 app.use("/api/auth", authRoutes);
 
 // Put specific routes first
-app.use("/api/boxes", boxesRoutes);
-app.use("/api/orders", orderRoutes);
+app.use("/api/boxes", requireSection("LOGISTICS"), boxesRoutes);
+app.use("/api/orders", requireSection("LOGISTICS"), orderRoutes);
 app.use("/api/facilities", facilityRoutes);
 app.use("/api/clinical", clinicalRoutes);
-app.use("/api/shipments", shipmentRoutes);
+app.use("/api/shipments", requireSection("LOGISTICS"), shipmentRoutes);
 app.use("/api/stock-locations", stockLocationRoutes);
 app.use("/api/products", productRoutes);
-app.use("/api/inventory", inventoryRoutes);
+app.use("/api/inventory", requireSection("LOGISTICS"), inventoryRoutes);
 app.use("/api/implementations", implementationRoutes);
 app.use("/api/counties", countyRoutes);
-app.use("/api/warehouses", warehouseRoutes);
+app.use("/api/warehouses", requireSection("LOGISTICS"), warehouseRoutes);
 app.use("/api/donors", donorRoutes);
-app.use("/api/purchase-orders", purchaseOrderRoutes);
-app.use("/api/warehouse-reports", warehouseReportRoutes);
-app.use("/api/stock-adjustments", stockAdjustmentRoutes);
-app.use("/api/stock-counts", stockCountRoutes);
-app.use("/api/labels", labelRoutes);
+app.use("/api/purchase-orders", requireSection("LOGISTICS"), purchaseOrderRoutes);
+app.use("/api/warehouse-reports", requireSection("LOGISTICS"), warehouseReportRoutes);
+app.use("/api/stock-adjustments", requireSection("LOGISTICS"), stockAdjustmentRoutes);
+app.use("/api/stock-counts", requireSection("LOGISTICS"), stockCountRoutes);
+app.use("/api/labels", requireSection("LOGISTICS"), labelRoutes);
 app.use("/api/dhis2", dhis2Routes);
 app.use("/api/dhis2-children", dhis2ChildrenRoutes);
 app.use("/api/dhis2-sync", dhis2SyncStatusRoutes);
+app.use("/api/samples", samplesRoutes);
 
 // ✅ ADD THIS (new) — keep it BEFORE app.use("/api", userRoutes)
-app.use("/api/dashboard", dashboardRoutes);
+app.use("/api/dashboard", dashboardSections, dashboardRoutes);
 
 // Keep /api (me + users) last
 app.use("/api", userRoutes);

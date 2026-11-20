@@ -2,6 +2,8 @@
 // Keeping this in one place prevents the mobile app and web dashboard from
 // receiving different country/implementation/module shapes.
 
+const { canUseFeature } = require("./features");
+
 const implementationInclude = {
   country: {
     select: {
@@ -22,6 +24,8 @@ const implementationInclude = {
     where: { enabled: true },
     select: { code: true },
   },
+  // Research samples tracked from sites to the laboratory (shows the sample tasks).
+  sampleProgram: { select: { enabled: true } },
 };
 
 function buildPlatformContext(user) {
@@ -44,6 +48,8 @@ function buildPlatformContext(user) {
       // Mobile stock-control tools (receive PO, stock count, report loss).
       warehouseTools: !!implementation.warehouseTools,
       trackerPrograms: Array.isArray(implementation.dhis2TrackerPrograms) ? implementation.dhis2TrackerPrograms.map((p) => p.code) : [],
+      // Still being built: shown to Super Admins only until released.
+      sampleTracking: !!implementation.sampleProgram?.enabled && canUseFeature(user, "researchSamples"),
     },
     enabledModules: Array.isArray(implementation.modules)
       ? implementation.modules.map((row) => row.module)

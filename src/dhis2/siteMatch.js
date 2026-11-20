@@ -11,7 +11,7 @@ const TYPES = /\b(otp|phcc|phcu|sc|tsfp|bsfp|opd|site|outreach|hospital|hosp|cen
 const full = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 const base = (s) => full(s).replace(TYPES, " ").replace(/\s+/g, "");
 const typeOf = (s) => (full(s).match(TYPES) || []).join(" ");
-const countyKey = (s) => String(s || "").toLowerCase().replace(/county/g, "").replace(/gograil/g, "gogrial").replace(/[^a-z]/g, "");
+const countyKey = (s) => String(s || "").toLowerCase().replace(/county/g, "").replace(/gograil/g, "gogrial").replace(/centre/g, "center").replace(/[^a-z]/g, "");
 
 /** Edit distance where swapping two neighbouring letters counts as one edit. */
 function distance(a, b) {

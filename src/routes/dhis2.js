@@ -12,6 +12,7 @@ const { audit } = require("../auth/audit");
 const client = require("../dhis2/client");
 const sync = require("../dhis2/sync");
 const tracker = require("../dhis2/tracker");
+const samples = require("../dhis2/samples");
 
 router.use(requireAuth, (req, res, next) =>
   req.user?.role === "SUPER_ADMIN" ? next() : res.status(403).json({ message: "Only a Super Admin can manage the DHIS2 integration" })
@@ -410,6 +411,67 @@ router.get("/imports", async (req, res) => {
         .map((s) => ({ facilityId: s.facilityId, siteName: names.get(s.facilityId) || "(unmapped)", events: s._count._all, reported: s._sum.reportedSachets || 0, deducted: s._sum.deductedSachets || 0, shortfall: s._sum.shortfallSachets || 0 }))
         .sort((a, b) => b.reported - a.reported),
     });
+  } catch (err) {
+    return fail(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Research samples (swabs) read from a DHIS2 specimen program
+// ---------------------------------------------------------------------------
+const sampleProgramRow = async (implementationId) => {
+  const p = await prisma.sampleProgram.findUnique({ where: { implementationId } });
+  if (!p) return null;
+  const [byStatus, lastRun] = await Promise.all([
+    prisma.sample.groupBy({ by: ["status"], where: { implementationId, deleted: false }, _count: { _all: true } }),
+    prisma.dhis2SyncRun.findFirst({ where: { implementationId, direction: "SAMPLES" }, orderBy: { startedAt: "desc" } }),
+  ]);
+  return { ...p, samples: byStatus.reduce((n, r) => n + r._count._all, 0), byStatus: Object.fromEntries(byStatus.map((r) => [r.status, r._count._all])), running: samples.isSamplesRunning(implementationId), lastRun };
+};
+
+// GET /api/dhis2/sample-program?implementationId=
+router.get("/sample-program", async (req, res) => {
+  try {
+    const id = implId(req, res);
+    if (!id) return;
+    return res.json(await sampleProgramRow(id));
+  } catch (err) {
+    return fail(res, err);
+  }
+});
+
+// PUT /api/dhis2/sample-program { implementationId, programId, enabled, redetect }
+// Choosing the program detects its sample fields by name.
+router.put("/sample-program", async (req, res) => {
+  try {
+    const id = implId(req, res);
+    if (!id) return;
+    const current = await prisma.sampleProgram.findUnique({ where: { implementationId: id } });
+    const programId = req.body?.programId ? String(req.body.programId).trim() : current?.programId;
+    if (!programId || !UID.test(programId)) return res.status(400).json({ message: "Choose the DHIS2 specimen program" });
+    let detected = null;
+    if (!current || current.programId !== programId || req.body?.redetect) detected = await samples.detectSampleMapping(programId);
+    const data = {
+      programId,
+      ...(detected ? { programName: detected.programName, mapping: detected.mapping, pullCursor: null } : {}),
+      ...(req.body?.enabled !== undefined ? { enabled: !!req.body.enabled } : {}),
+    };
+    await prisma.sampleProgram.upsert({ where: { implementationId: id }, create: { implementationId: id, mapping: {}, ...data }, update: data });
+    await audit(req, { action: "DHIS2_SAMPLE_PROGRAM_SAVED", targetType: "IMPLEMENTATION", target: { id, name: "DHIS2" }, implementationId: id, details: { programId, enabled: data.enabled } });
+    return res.json(await sampleProgramRow(id));
+  } catch (err) {
+    return fail(res, err);
+  }
+});
+
+// POST /api/dhis2/sample-program/sync { implementationId, fromStart }
+router.post("/sample-program/sync", async (req, res) => {
+  try {
+    const id = implId(req, res);
+    if (!id) return;
+    if (!client.isConfigured()) return res.status(503).json({ message: "DHIS2 is not configured on the server (set DHIS2_URL and DHIS2_TOKEN in .env)" });
+    const out = await samples.syncSamples(id, { trigger: "MANUAL", fromStart: !!req.body?.fromStart });
+    return res.json(out);
   } catch (err) {
     return fail(res, err);
   }

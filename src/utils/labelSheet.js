@@ -151,4 +151,4 @@ async function writeA3Labels(res, boxes, filename, formatName) {
   doc.end();
 }
 
-module.exports = { writeA3Labels, sortBoxes, FORMATS };
+module.exports = { writeA3Labels, sortBoxes, FORMATS, drawQr, mmToPt };

@@ -420,6 +420,8 @@ function startScheduler() {
       }
       // Children from tracker programs (OTP, ...), on the same interval.
       await require("./tracker").syncDueTrackerPrograms();
+      // Research samples (swabs) from the specimen program, on the same interval.
+      await require("./samples").syncDueSamplePrograms();
     } catch (err) {
       console.error("DHIS2 scheduler:", err.message || err);
     }

@@ -72,6 +72,11 @@ router.get("/", requireAuth, async (req, res) => {
       if (facility.implementationId !== countryId) {
         return res.status(403).json({ message: "Forbidden: not in your country" });
       }
+    } else if (req.user.area) {
+      // Programme manager / officer, logistics manager, area viewer: their area.
+      if (!req.user.area.locationIds.includes(facility.id)) {
+        return res.status(403).json({ message: "Forbidden: not in your area" });
+      }
     } else if (req.user.role === "VIEWER" && req.user.facilityType === "WAREHOUSE") {
       // A viewer on a warehouse reads everything below it.
       const ids = await locationWithDescendants(req.user.facilityId);

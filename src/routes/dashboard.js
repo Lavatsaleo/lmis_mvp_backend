@@ -282,6 +282,15 @@ async function getScope(req) {
     };
   }
 
+  // An area (programme manager / officer, logistics manager, area viewer)
+  if (req.user?.area) {
+    const locations = await prisma.facility.findMany({
+      where: { id: { in: req.user.area.locationIds } },
+      select: { id: true, type: true },
+    });
+    return scopeFrom(locations, role === "WAREHOUSE_OFFICER" ? warehouseId : null);
+  }
+
   // Whole country
   const countryId = countryWideImplementationId(req.user);
   if (countryId) {
@@ -2236,6 +2245,7 @@ const KENYA_OUTCOMES = [
   ["died", /died|death/i],
   ["defaulted", /lost to follow|default/i],
   ["nonResponse", /deteriorat|not achieved|non.?respon/i],
+  ["referred", /referr|hospital/i],
 ];
 const exitGroup = (o) => {
   const text = String(o || "");
@@ -2300,7 +2310,7 @@ router.get("/programme-map", requireAuth, requireModule("CLINICAL"), async (req,
     const sites = new Map();
     const slot = (facilityId, program) => {
       const site = sites.get(facilityId);
-      site.programs[program] = site.programs[program] || { admissions: 0, inTreatment: 0, missed: 0, cured: 0, died: 0, defaulted: 0, nonResponse: 0, otherExits: 0 };
+      site.programs[program] = site.programs[program] || { admissions: 0, inTreatment: 0, missed: 0, cured: 0, died: 0, defaulted: 0, nonResponse: 0, referred: 0, sustained: 0, relapsed: 0, incorrect: 0, otherExits: 0 };
       return site.programs[program];
     };
     const byId = new Map(facilities.map((f) => [f.id, f]));

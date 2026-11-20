@@ -17,6 +17,8 @@ async function visibleWarehouseWhere(req) {
   }
   const countryId = countryWideImplementationId(req.user);
   if (countryId) return { ...base, implementationId: countryId };
+  // An area: its warehouses (a logistics manager's, or those in a programme manager's counties).
+  if (req.user.area) return { ...base, id: { in: req.user.area.locationIds } };
   if (req.user.facilityType === "WAREHOUSE" && req.user.facilityId) {
     return { ...base, id: { in: await locationWithDescendants(req.user.facilityId) } };
   }

@@ -6,7 +6,10 @@ function requireRole(...args) {
   return (req, res, next) => {
     if (!req.user) return res.status(401).json({ message: "Unauthorized" });
 
-    if (!roles.includes(req.user.role)) {
+    // Clinician is the old name of Facility Staff (FACILITY_OFFICER): a route
+    // open to either is open to both.
+    const allowed = roles.includes(req.user.role) || (req.user.role === "FACILITY_OFFICER" && roles.includes("CLINICIAN"));
+    if (!allowed) {
       return res.status(403).json({ message: "Forbidden" });
     }
 

@@ -3,6 +3,7 @@ const bcrypt = require("bcrypt");
 const { z } = require("zod");
 
 const prisma = require("../lib/prisma");
+const { Prisma } = require("@prisma/client");
 const { requireAuth } = require("../middleware/auth");
 const { revokeAllRefreshTokensForUser } = require("../auth/refreshTokens");
 const { isCountryAdmin, requireAdmin, canAdministerImplementation } = require("../auth/access");
@@ -14,7 +15,57 @@ router.get("/me", requireAuth, async (req, res) => {
   return res.json({ user: req.user });
 });
 
-const ROLE_VALUES = ["SUPER_ADMIN", "COUNTRY_ADMIN", "WAREHOUSE_OFFICER", "FACILITY_OFFICER", "CLINICIAN", "VIEWER"];
+// ---------------------------------------------------------------------------
+// Logistics manager: the warehouses of their area, and the one they are
+// working at (their stock work - receiving, counts, dispatch - happens there).
+// ---------------------------------------------------------------------------
+async function workableWarehouses(user) {
+  if (user.accountRole !== "LOGISTICS_MANAGER" || !user.area) return [];
+  return prisma.facility.findMany({
+    where: { id: { in: user.area.locationIds }, type: "WAREHOUSE" },
+    select: { id: true, code: true, name: true, stockLocationType: true },
+    orderBy: { name: "asc" },
+  });
+}
+
+router.get("/me/working-locations", requireAuth, async (req, res) => {
+  const warehouses = await workableWarehouses(req.user);
+  return res.json({ current: req.user.facilityId || null, warehouses });
+});
+
+router.post("/me/working-location", requireAuth, async (req, res) => {
+  try {
+    const id = String(req.body?.facilityId || "");
+    const warehouses = await workableWarehouses(req.user);
+    const target = warehouses.find((w) => w.id === id);
+    if (!target) return res.status(400).json({ message: "Choose one of your warehouses" });
+    await prisma.user.update({ where: { id: req.user.id }, data: { facilityId: target.id } });
+    await audit(req, { action: "WORKING_WAREHOUSE_CHANGED", targetType: "USER", target: { id: req.user.id, name: req.user.fullName }, implementationId: req.user.implementationId, details: { warehouse: target.name } });
+    return res.json({ ok: true, current: target.id });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+const { isReleased } = require("../platform/features");
+const { AREA_ROLES, SECTIONS, SECTION_ROLES } = require("../auth/access");
+const ROLE_VALUES = [
+  "SUPER_ADMIN",
+  "COUNTRY_ADMIN",
+  "PROGRAM_MANAGER",
+  "PROGRAM_OFFICER",
+  "LOGISTICS_MANAGER",
+  "WAREHOUSE_OFFICER",
+  "FACILITY_OFFICER",
+  "CLINICIAN",
+  "VIEWER",
+  "RESEARCHER",
+];
+// Clinician is the old name of Facility Staff: stored as FACILITY_OFFICER.
+const storedRole = (role) => (role === "CLINICIAN" ? "FACILITY_OFFICER" : role);
+// Roles that belong to a whole country and have no location.
+const COUNTRY_ROLES = new Set(["COUNTRY_ADMIN", "RESEARCHER"]);
 // Only a SUPER_ADMIN may create, edit or grant these.
 const ADMIN_ROLES = new Set(["SUPER_ADMIN", "COUNTRY_ADMIN"]);
 
@@ -27,7 +78,53 @@ const createUserSchema = z.object({
   implementationId: z.string().min(1).optional(),
   // Default true: the user picks their own password at first sign-in.
   requirePasswordChange: z.boolean().optional(),
+  // Area (programme manager / officer, logistics manager, area viewer).
+  countyIds: z.array(z.string().min(1)).max(100).optional(),
+  areaFacilityIds: z.array(z.string().min(1)).max(500).optional(),
+  // Sections a viewer / programme manager / officer may open.
+  sections: z.array(z.enum(SECTIONS)).max(SECTIONS.length).optional(),
 });
+
+/**
+ * The area rows of a user, checked against the role and the country:
+ *  - PROGRAM_MANAGER: counties;
+ *  - PROGRAM_OFFICER: counties and/or sites;
+ *  - LOGISTICS_MANAGER: warehouses (they work at one of them at a time);
+ *  - VIEWER: optional counties and/or locations (else as before).
+ * Returns { areas: [...] | null, warehouses } or { error }.
+ */
+async function resolveArea(role, { countyIds = [], facilityIds = [] }, implementationId) {
+  const counties = [...new Set(countyIds)];
+  const locations = [...new Set(facilityIds)];
+  const wanted = AREA_ROLES.has(role) || (role === "VIEWER" && (counties.length || locations.length));
+  if (!wanted) return { areas: null, warehouses: [] };
+  const fail = (message) => ({ error: { status: 400, message } });
+  if (!implementationId) return fail("Choose the country first");
+  if (role === "LOGISTICS_MANAGER" && counties.length) return fail("A logistics manager is given warehouses, not counties");
+  if (role === "PROGRAM_MANAGER" && locations.length) return fail("A programme manager is given counties (use Programme Officer for single sites)");
+  if (!counties.length && !locations.length) {
+    return fail(role === "LOGISTICS_MANAGER" ? "Choose at least one warehouse" : role === "PROGRAM_MANAGER" ? "Choose at least one county" : "Choose at least one county or site");
+  }
+  const foundCounties = counties.length ? await prisma.county.findMany({ where: { id: { in: counties }, implementationId }, select: { id: true } }) : [];
+  if (foundCounties.length !== counties.length) return fail("Some counties are not in this country");
+  const foundLocations = locations.length
+    ? await prisma.facility.findMany({ where: { id: { in: locations }, implementationId }, select: { id: true, type: true, name: true } })
+    : [];
+  if (foundLocations.length !== locations.length) return fail("Some locations are not in this country");
+  if (role === "LOGISTICS_MANAGER" && foundLocations.some((f) => f.type !== "WAREHOUSE")) return fail("A logistics manager is given warehouses only");
+  return {
+    areas: [...foundCounties.map((c) => ({ countyId: c.id })), ...foundLocations.map((f) => ({ facilityId: f.id }))],
+    warehouses: foundLocations.filter((f) => f.type === "WAREHOUSE"),
+  };
+}
+
+/** Stored sections: only for viewers and programme managers / officers. */
+const sectionsFor = (role, sections) => (SECTION_ROLES.has(role) && Array.isArray(sections) && sections.length ? [...new Set(sections)] : null);
+
+const AREA_SELECT = {
+  sections: true,
+  areas: { select: { county: { select: { id: true, name: true } }, facility: { select: { id: true, code: true, name: true, type: true } } } },
+};
 
 async function activeImplementation(implementationId) {
   if (!implementationId) return null;
@@ -36,20 +133,24 @@ async function activeImplementation(implementationId) {
 
 // Resolve and validate where a user is assigned.
 //  - SUPER_ADMIN: no assignment; sees everything.
-//  - COUNTRY_ADMIN: no location; one implementation (required).
+//  - COUNTRY_ADMIN, RESEARCHER (research laboratory): no location; one
+//    implementation (required).
 //  - VIEWER: a WAREHOUSE (sees it and everything below it), a FACILITY (only
 //    it), or no location + an implementation (the whole country, read-only).
 //  - WAREHOUSE_OFFICER: a WAREHOUSE.
 //  - CLINICIAN / FACILITY_OFFICER: a FACILITY linked to a warehouse.
 // Returns { facilityId, implementationId } or { error: { status, message } }.
 async function resolveUserAssignment({ role, facilityCode, implementationId }) {
+  if (role === "RESEARCHER" && !isReleased("researchSamples")) {
+    return { error: { status: 400, message: "The Researcher role is not available yet" } };
+  }
   if (role === "SUPER_ADMIN") {
     return { facilityId: null, implementationId: implementationId || null };
   }
 
-  if (role === "COUNTRY_ADMIN" || (role === "VIEWER" && !facilityCode)) {
-    if (role === "COUNTRY_ADMIN" && facilityCode) {
-      return { error: { status: 400, message: "COUNTRY_ADMIN covers a whole country and is not assigned to a location" } };
+  if (COUNTRY_ROLES.has(role) || AREA_ROLES.has(role) || (role === "VIEWER" && !facilityCode)) {
+    if (COUNTRY_ROLES.has(role) && facilityCode) {
+      return { error: { status: 400, message: `${role} covers a whole country and is not assigned to a location` } };
     }
     if (!(await activeImplementation(implementationId))) {
       return {
@@ -58,7 +159,7 @@ async function resolveUserAssignment({ role, facilityCode, implementationId }) {
           message:
             role === "VIEWER"
               ? "VIEWER needs a warehouse, a facility, or a country (implementationId) for country-wide read access"
-              : "COUNTRY_ADMIN needs a country (implementationId)",
+              : `${role} needs a country (implementationId)`,
         },
       };
     }
@@ -167,8 +268,12 @@ router.post("/admin/users", requireAuth, requireAdmin, async (req, res) => {
       return res.status(400).json({ message: "Invalid input", errors: parsed.error.flatten() });
     }
 
-    const { email, fullName, password, role } = parsed.data;
-    const facilityCode = parsed.data.facilityCode ? String(parsed.data.facilityCode).trim() : null;
+    const { email, fullName, password } = parsed.data;
+    const role = storedRole(parsed.data.role);
+    const areaInput = { countyIds: parsed.data.countyIds || [], facilityIds: parsed.data.areaFacilityIds || [] };
+    const hasAreaInput = areaInput.countyIds.length + areaInput.facilityIds.length > 0;
+    // An area viewer / area role has no single location.
+    const facilityCode = parsed.data.facilityCode && !AREA_ROLES.has(role) && !(role === "VIEWER" && hasAreaInput) ? String(parsed.data.facilityCode).trim() : null;
 
     const roleLimit = countryAdminLimit(req, { grantRole: role });
     if (roleLimit) return res.status(403).json({ message: roleLimit });
@@ -200,17 +305,34 @@ router.post("/admin/users", requireAuth, requireAdmin, async (req, res) => {
       return res.status(400).json({ message: "implementationId not found or inactive" });
     }
 
+    const area = await resolveArea(role, areaInput, implementationId);
+    if (area.error) return res.status(area.error.status).json({ message: area.error.message });
+    // A logistics manager starts working at their first warehouse.
+    const workingId = role === "LOGISTICS_MANAGER" ? area.warehouses[0]?.id || null : facilityId;
+
     const passwordHash = await bcrypt.hash(password, 10);
     const mustChangePassword = parsed.data.requirePasswordChange !== false;
+    const sections = sectionsFor(role, parsed.data.sections);
 
     const user = await prisma.user.create({
-      data: { email, fullName, passwordHash, role, facilityId, implementationId, isActive: true, mustChangePassword },
+      data: {
+        email,
+        fullName,
+        passwordHash,
+        role,
+        facilityId: workingId,
+        implementationId,
+        isActive: true,
+        mustChangePassword,
+        ...(sections ? { sections } : {}),
+        ...(area.areas ? { areas: { create: area.areas } } : {}),
+      },
     });
 
     await audit(req, {
       action: "USER_CREATED",
       target: user,
-      details: { role, facilityCode, mustChangePassword },
+      details: { role, facilityCode, mustChangePassword, ...(area.areas ? { area: areaInput } : {}), ...(sections ? { sections } : {}) },
     });
 
     return res.status(201).json({
@@ -307,6 +429,7 @@ router.get("/admin/users", requireAuth, requireAdmin, async (req, res) => {
           lockedUntil: true,
           createdAt: true,
           lastLoginAt: true,
+          ...AREA_SELECT,
         },
       }),
     ]);
@@ -340,6 +463,10 @@ const updateUserSchema = z.object({
   countryWide: z.boolean().optional(),
   // Clear a sign-in lock caused by repeated wrong passwords.
   unlock: z.boolean().optional(),
+  // Area and sections (replace the current ones when given).
+  countyIds: z.array(z.string().min(1)).max(100).optional(),
+  areaFacilityIds: z.array(z.string().min(1)).max(500).optional(),
+  sections: z.array(z.enum(SECTIONS)).max(SECTIONS.length).optional(),
 });
 
 const USER_DETAIL_SELECT = {
@@ -354,6 +481,7 @@ const USER_DETAIL_SELECT = {
   lockedUntil: true,
   lastLoginAt: true,
   facility: { select: { id: true, code: true, name: true, type: true } },
+  ...AREA_SELECT,
 };
 
 router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res) => {
@@ -365,12 +493,12 @@ router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res)
     const userId = String(req.params.userId);
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      include: { facility: { select: { code: true } } },
+      include: { facility: { select: { code: true } }, areas: true },
     });
     if (!user) return res.status(404).json({ message: "User not found" });
 
     const isSelf = userId === req.user.id;
-    const nextRole = body.role || user.role;
+    const nextRole = storedRole(body.role || user.role);
     const roleChanged = nextRole !== user.role;
 
     // A country admin only manages non-admin users of their own country (and
@@ -389,7 +517,8 @@ router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res)
     if (isSelf && body.isActive === false) {
       return res.status(400).json({ code: "SELF_LOCKOUT", message: "You cannot disable your own account." });
     }
-    if (isSelf && (roleChanged || body.facilityCode || body.implementationId || body.countryWide)) {
+    const areaGiven = body.countyIds !== undefined || body.areaFacilityIds !== undefined;
+    if (isSelf && (roleChanged || body.facilityCode || body.implementationId || body.countryWide || areaGiven || body.sections)) {
       return res.status(400).json({ code: "SELF_LOCKOUT", message: "You cannot change your own role or assignment." });
     }
     const losesSuperAdmin = user.role === "SUPER_ADMIN" && user.isActive && (roleChanged || body.isActive === false);
@@ -421,7 +550,16 @@ router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res)
       roleChanged ||
       !!body.facilityCode ||
       !!body.countryWide ||
+      areaGiven ||
       (!!body.implementationId && body.implementationId !== user.implementationId);
+    // The area after this change: the one given, else the current one (a
+    // viewer moved to one location or the whole country loses it).
+    const areaInput = areaGiven
+      ? { countyIds: body.countyIds || [], facilityIds: body.areaFacilityIds || [] }
+      : (nextRole === "VIEWER" && (body.facilityCode || body.countryWide)) || !(AREA_ROLES.has(nextRole) || nextRole === "VIEWER")
+      ? { countyIds: [], facilityIds: [] }
+      : { countyIds: user.areas.map((a) => a.countyId).filter(Boolean), facilityIds: user.areas.map((a) => a.facilityId).filter(Boolean) };
+    const areaViewer = nextRole === "VIEWER" && areaInput.countyIds.length + areaInput.facilityIds.length > 0;
     if (assignmentTouched) {
       if (nextRole === "SUPER_ADMIN") {
         if (body.facilityCode) {
@@ -429,7 +567,7 @@ router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res)
         }
         data.facilityId = null;
       } else {
-        const locationLess = nextRole === "COUNTRY_ADMIN" || (nextRole === "VIEWER" && !!body.countryWide);
+        const locationLess = COUNTRY_ROLES.has(nextRole) || AREA_ROLES.has(nextRole) || areaViewer || (nextRole === "VIEWER" && !!body.countryWide);
         const facilityCode = locationLess
           ? null
           : body.facilityCode
@@ -452,10 +590,21 @@ router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res)
         const moduleError = await roleModuleError(nextRole, implementationId);
         if (moduleError) return res.status(400).json({ code: "ROLE_NOT_AVAILABLE", message: moduleError });
 
+        const area = await resolveArea(nextRole, areaInput, implementationId);
+        if (area.error) return res.status(area.error.status).json({ message: area.error.message });
         data.facilityId = assignment.facilityId;
+        if (nextRole === "LOGISTICS_MANAGER") {
+          // Keep working where they are if it is still one of their warehouses.
+          data.facilityId = area.warehouses.some((w) => w.id === user.facilityId) ? user.facilityId : area.warehouses[0]?.id || null;
+        }
         data.implementationId = implementationId;
+        data.areas = { deleteMany: {}, ...(area.areas ? { create: area.areas } : {}) };
       }
       if (roleChanged) data.role = nextRole;
+    }
+    if (body.sections !== undefined || roleChanged) {
+      const sections = sectionsFor(nextRole, body.sections !== undefined ? body.sections : user.sections);
+      data.sections = sections === null ? Prisma.DbNull : sections;
     }
 
     if (Object.keys(data).length === 0) {
@@ -467,7 +616,7 @@ router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res)
     // refresh tokens so the apps pick up the new permissions.
     const locationChanged = "facilityId" in data && data.facilityId !== user.facilityId;
     const countryChanged = "implementationId" in data && data.implementationId !== user.implementationId;
-    if (data.isActive === false || data.passwordHash || roleChanged || locationChanged || countryChanged) {
+    if (data.isActive === false || data.passwordHash || roleChanged || locationChanged || countryChanged || areaGiven) {
       await revokeAllRefreshTokensForUser(userId);
     }
 
@@ -492,6 +641,8 @@ router.patch("/admin/users/:userId", requireAuth, requireAdmin, async (req, res)
     if (locationChanged) changes.facility = { from: user.facility?.code || null, to: updated.facility?.code || null };
     if (countryChanged) changes.implementationId = { from: user.implementationId, to: data.implementationId };
     if (data.fullName) changes.fullName = { from: user.fullName, to: data.fullName };
+    if (areaGiven) changes.area = { counties: body.countyIds || [], locations: body.areaFacilityIds || [] };
+    if (body.sections !== undefined) changes.sections = body.sections;
     if (Object.keys(changes).length) {
       await audit(req, { action: roleChanged ? "ROLE_CHANGED" : "USER_UPDATED", target: updated, details: changes });
     }

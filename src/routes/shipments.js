@@ -12,9 +12,13 @@ const { countryWideImplementationId, locationWithDescendants } = require('../aut
 //    warehouse in their implementation.
 //  - VIEWER on a warehouse: shipments out of or into anything below it.
 // Returns { implementationId } | { locationIds } | null (use the normal rules).
-async function widerShipmentView(req) {
+async function widerShipmentView(req, { detail = false } = {}) {
   const implementationId = countryWideImplementationId(req.user);
   if (implementationId) return { implementationId };
+  // An area: read-only roles list its shipments; a logistics manager lists the
+  // ones of the warehouse they are working at (like an officer) but may open
+  // any shipment of their area.
+  if (req.user.area && (detail || req.user.role === 'VIEWER')) return { locationIds: req.user.area.locationIds };
   if (req.user.role === 'VIEWER' && req.user.facilityType === 'WAREHOUSE' && req.user.facilityId) {
     return { locationIds: await locationWithDescendants(req.user.facilityId) };
   }
@@ -23,7 +27,7 @@ async function widerShipmentView(req) {
 
 async function canSeeShipment(req, shipment) {
   if (req.user.role === 'SUPER_ADMIN') return true;
-  const wider = await widerShipmentView(req);
+  const wider = await widerShipmentView(req, { detail: true });
   if (wider?.implementationId) {
     const from = await prisma.facility.findUnique({
       where: { id: String(shipment.fromWarehouseId) },

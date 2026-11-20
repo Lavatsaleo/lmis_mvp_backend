@@ -1,6 +1,7 @@
 const { verifyAccessToken } = require("../utils");
 const { prisma } = require("../db");
 const { implementationInclude, buildPlatformContext } = require("../platform/context");
+const { permissionRole, userSections, loadArea } = require("../auth/access");
 
 // While a user must change their password, only these work (so the apps can
 // show who is signed in, change it, or sign out).
@@ -32,6 +33,7 @@ async function requireAuth(req, res, next) {
         implementation: {
           include: implementationInclude,
         },
+        areas: true,
       },
     });
 
@@ -61,7 +63,13 @@ async function requireAuth(req, res, next) {
       id: user.id,
       email: user.email,
       fullName: user.fullName,
-      role: user.role,
+      // The role the checks use (see auth/access.js); the account's own role below.
+      role: permissionRole(user.role),
+      accountRole: user.role,
+      // Counties / locations of a user with an area (null = none), and the
+      // dashboard sections they may open (null = no limit).
+      area: await loadArea(user),
+      sections: userSections(user.role, user.sections),
       facilityId: user.facilityId,
       implementationId: user.implementationId || null,
       platformContext: buildPlatformContext(user),

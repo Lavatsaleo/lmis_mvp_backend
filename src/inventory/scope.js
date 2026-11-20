@@ -47,6 +47,16 @@ async function resolveLocationScope(req, { requestedLocationId = null } = {}) {
     return { implementationId, locationIds: locations.map((x) => x.id), locations };
   }
 
+  // An area (programme manager / officer, logistics manager, area viewer).
+  if (req.user?.area) {
+    const allowed = req.user.area.locationIds.filter((id) => byId.has(id));
+    if (requestedLocationId) {
+      const id = String(requestedLocationId);
+      return { implementationId, locationIds: allowed.includes(id) ? [id] : [], locations };
+    }
+    return { implementationId, locationIds: allowed, locations };
+  }
+
   const assignedId = req.user?.facilityId ? String(req.user.facilityId) : null;
   if (!assignedId || !byId.has(assignedId)) {
     return { implementationId, locationIds: [], locations };

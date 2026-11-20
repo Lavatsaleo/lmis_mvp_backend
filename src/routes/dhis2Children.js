@@ -11,14 +11,24 @@ const express = require("express");
 
 const prisma = require("../lib/prisma");
 const { requireAuth } = require("../middleware/auth");
-const { isSuperAdmin, countryWideImplementationId, locationWithDescendants } = require("../auth/access");
+const { isSuperAdmin, countryWideImplementationId, locationWithDescendants, hasSection } = require("../auth/access");
 const { audit } = require("../auth/audit");
 const { optionName } = require("../dhis2/tracker");
 const { siteMatcher } = require("../dhis2/siteMatch");
 const { Prisma } = require("@prisma/client");
+const { buildRegister } = require("../reports/registers");
 
 const router = express.Router();
 router.use(requireAuth);
+// Sections: the programme map needs "Outcomes", everything else the Digital
+// register ("Clinical"); the program list serves both.
+router.use((req, res, next) => {
+  const path = req.path.replace(/\/+$/, "");
+  const section = path === "/map" ? "OUTCOMES" : path === "/programs" ? null : "CLINICAL";
+  if (section && !hasSection(req.user, section)) return res.status(403).json({ message: "Your account cannot open this section" });
+  if (!section && !hasSection(req.user, "CLINICAL") && !hasSection(req.user, "OUTCOMES")) return res.status(403).json({ message: "Your account cannot open this section" });
+  return next();
+});
 
 const DAY = 86400000;
 const startOfTodayUtc = () => {
@@ -27,10 +37,32 @@ const startOfTodayUtc = () => {
   return d;
 };
 
+// Research programs (trials and sample collection: OTP RCT, RAMP RCT, RAMP RCT
+// (Non Response), Specimen / Sample collection) are listed on the Research
+// register, not the Digital register, and only for users allowed to see research.
+const isResearchProgram = (p) => /\bRCT\b|non.?respon|specimen|sample/i.test(`${p.code} ${p.name}`);
+const canSeeResearch = (u) => hasSection(u, "RESEARCH");
+
 /** What this user may see: a where-fragment, or null for nothing. */
 async function childScope(req) {
+  const area = await areaScope(req);
+  if (!area || canSeeResearch(req.user)) return area;
+  const programs = await prisma.dhis2TrackerProgram.findMany({ select: { id: true, code: true, name: true } });
+  const hidden = programs.filter(isResearchProgram).map((p) => p.id);
+  return hidden.length ? { ...area, programConfigId: { notIn: hidden } } : area;
+}
+
+/** The sites this user may see. */
+async function areaScope(req) {
   const u = req.user;
   if (isSuperAdmin(u)) return req.query.implementationId ? { implementationId: String(req.query.implementationId) } : {};
+  // An area: its Anchor sites, and DHIS2 sites of its counties not in Anchor.
+  if (u.area) {
+    return {
+      implementationId: u.implementationId || "__none__",
+      OR: [{ facilityId: { in: u.area.locationIds } }, ...(u.area.countyNames.length ? [{ countyName: { in: u.area.countyNames } }] : [])],
+    };
+  }
   const countryId = countryWideImplementationId(u);
   if (countryId) return { implementationId: countryId };
   if (u.facilityType === "WAREHOUSE" && u.facilityId) {
@@ -139,13 +171,14 @@ router.get("/programs", async (req, res) => {
     const scope = await childScope(req);
     if (!scope) return res.json([]);
     const implWhere = scope.implementationId ? { implementationId: scope.implementationId } : isSuperAdmin(req.user) ? {} : { implementationId: req.user.implementationId || "__none__" };
-    const programs = await prisma.dhis2TrackerProgram.findMany({ where: implWhere, orderBy: { code: "asc" } });
+    const research = canSeeResearch(req.user);
+    const programs = (await prisma.dhis2TrackerProgram.findMany({ where: implWhere, orderBy: { code: "asc" } })).filter((p) => research || !isResearchProgram(p));
     const counts = await prisma.dhis2Child.groupBy({ by: ["programConfigId"], where: { AND: [{ deleted: false }, scope] }, _count: { _all: true } });
     const byProgram = new Map(counts.map((c) => [c.programConfigId, c._count._all]));
     return res.json(
       programs
         .filter((p) => p.enabled || byProgram.get(p.id))
-        .map((p) => ({ id: p.id, implementationId: p.implementationId, code: p.code, name: p.name, commodity: p.commodity, children: byProgram.get(p.id) || 0, lastPullAt: p.lastPullAt, startDate: p.startDate }))
+        .map((p) => ({ id: p.id, implementationId: p.implementationId, code: p.code, name: p.name, commodity: p.commodity, research: isResearchProgram(p), children: byProgram.get(p.id) || 0, lastPullAt: p.lastPullAt, startDate: p.startDate }))
     );
   } catch (err) {
     return fail(res, err);
@@ -290,11 +323,19 @@ router.get("/export.csv", async (req, res) => {
 // period, children in treatment now, discharges by outcome in the period and
 // commodities given in the period, with each site's coordinates.
 // ---------------------------------------------------------------------------
+// Order matters: the first group that matches wins.
 const OUTCOME_GROUPS = [
+  // Enrolled by mistake: not a programme result, left out of the rates.
+  ["incorrect", /incorrect|wrong(ly)? (enrol|admit)/i],
+  // RAMP (after treatment): sustained recovery or relapse.
+  ["sustained", /sustained/i],
+  ["relapsed", /relapse/i],
   ["cured", /cured|recovered/i],
   ["died", /died|death|dead/i],
-  ["defaulted", /default/i],
+  ["defaulted", /default|lost to follow/i],
   ["nonResponse", /non.?respon/i],
+  // Hospitalised: referred to the SC / hospital, or back to OTP (regressed).
+  ["referred", /referr|hospital|transfer(red)? to sc|t-sc|regress/i],
 ];
 const outcomeGroup = (o) => OUTCOME_GROUPS.find(([, re]) => re.test(String(o || "")))?.[0] || "otherExits";
 
@@ -303,7 +344,9 @@ router.get("/map", async (req, res) => {
     const scope = await childScope(req);
     if (!scope) return res.status(403).json({ message: "Your account cannot view children" });
     const implWhere = scope.implementationId ? { implementationId: scope.implementationId } : isSuperAdmin(req.user) ? {} : { implementationId: req.user.implementationId || "__none__" };
-    const programs = await prisma.dhis2TrackerProgram.findMany({ where: implWhere, select: { id: true, code: true, name: true, implementationId: true }, orderBy: { code: "asc" } });
+    const programs = (await prisma.dhis2TrackerProgram.findMany({ where: implWhere, select: { id: true, code: true, name: true, implementationId: true }, orderBy: { code: "asc" } })).filter(
+      (p) => canSeeResearch(req.user) || !isResearchProgram(p)
+    );
     const wanted = String(req.query.programIds || "")
       .split(",")
       .map((x) => x.trim())
@@ -327,6 +370,12 @@ router.get("/map", async (req, res) => {
     // Commodities given in the period, per site and program.
     const scopeSql = [];
     if (scope.implementationId) scopeSql.push(Prisma.sql`c.implementationId = ${scope.implementationId}`);
+    if (req.user.area) {
+      const { locationIds, countyNames } = req.user.area;
+      const parts = [locationIds.length ? Prisma.sql`c.facilityId IN (${Prisma.join(locationIds)})` : Prisma.sql`1 = 0`];
+      if (countyNames.length) parts.push(Prisma.sql`c.countyName IN (${Prisma.join(countyNames)})`);
+      scopeSql.push(Prisma.sql`(${Prisma.join(parts, " OR ")})`);
+    }
     if (scope.facilityId?.in) scopeSql.push(scope.facilityId.in.length ? Prisma.sql`c.facilityId IN (${Prisma.join(scope.facilityId.in)})` : Prisma.sql`1 = 0`);
     else if (typeof scope.facilityId === "string") scopeSql.push(Prisma.sql`c.facilityId = ${scope.facilityId}`);
     const given = programIds.length
@@ -368,7 +417,7 @@ router.get("/map", async (req, res) => {
     const slot = (orgUnitUid, programConfigId) => {
       const site = sites.get(orgUnitUid);
       if (!site) return null;
-      site.programs[programConfigId] = site.programs[programConfigId] || { admissions: 0, inTreatment: 0, missed: 0, cured: 0, died: 0, defaulted: 0, nonResponse: 0, otherExits: 0 };
+      site.programs[programConfigId] = site.programs[programConfigId] || { admissions: 0, inTreatment: 0, missed: 0, cured: 0, died: 0, defaulted: 0, nonResponse: 0, referred: 0, sustained: 0, relapsed: 0, incorrect: 0, otherExits: 0 };
       return site.programs[programConfigId];
     };
     for (const r of admissions) { const x = slot(r.orgUnitUid, r.programConfigId); if (x) x.admissions = r._count._all; }
@@ -382,7 +431,7 @@ router.get("/map", async (req, res) => {
 
     // GPS-list sites with no records yet (country-wide views only).
     const usedGps = new Set([...sites.values()].map((x) => x.gpsName).filter(Boolean));
-    const countryWide = !scope.facilityId;
+    const countryWide = !scope.facilityId && !req.user.area;
     const idleSites = countryWide
       ? mapSites.filter((m) => !usedGps.has(m.name)).map((m) => ({ name: m.name, state: m.state, county: m.county, payam: m.payam, latitude: m.latitude, longitude: m.longitude, issues: m.issues }))
       : [];
@@ -399,6 +448,140 @@ router.get("/map", async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// GET /api/dhis2-children/registers/:kind?site=<orgUnitUid>&from=&to=&implementationId=
+// The facility register (SAM from OTP, MAM from TSFP U5 / PBW) for one site, as
+// the Excel register book: children admitted in the period with every visit and
+// the discharge. It carries names, like the paper book; each download is audited.
+// ---------------------------------------------------------------------------
+const REGISTER_PROGRAMS = {
+  // Which tracker programs fill which sheet (by program code or name).
+  SAM: [["SAM", (p) => /\b(OTP|SAM)\b/i.test(`${p.code} ${p.name}`) && !/TSFP/i.test(`${p.code} ${p.name}`)]],
+  MAM: [
+    ["MAM_U5", (p) => /TSFP/i.test(`${p.code} ${p.name}`) && !/PBW|PLW|pregnan|lactat/i.test(`${p.code} ${p.name}`)],
+    ["MAM_PLW", (p) => /PBW|PLW|pregnan|lactat/i.test(`${p.code} ${p.name}`)],
+  ],
+};
+
+router.get("/registers/:kind", async (req, res) => {
+  try {
+    const kind = String(req.params.kind || "").toUpperCase().replace(/\.XLSX$/, "");
+    if (!REGISTER_PROGRAMS[kind]) return res.status(404).json({ message: "Unknown register (use sam or mam)" });
+    const scope = await childScope(req);
+    if (!scope) return res.status(403).json({ message: "Your account cannot view children" });
+    const site = String(req.query.site || "").trim();
+    if (!site) return res.status(400).json({ message: "Choose the site" });
+    const from = dayStart(req.query.from);
+    const to = dayEnd(req.query.to);
+    if (!from || !to) return res.status(400).json({ message: "Choose the admission period (from and to)" });
+
+    // The site's country, within what this user may see.
+    const any = await prisma.dhis2Child.findFirst({ where: { AND: [{ deleted: false }, scope, { orgUnitUid: site }] }, select: { implementationId: true, orgUnitName: true } });
+    if (!any) return res.status(404).json({ message: "No children from this site" });
+    const programs = await prisma.dhis2TrackerProgram.findMany({ where: { implementationId: any.implementationId }, select: { id: true, code: true, name: true, labels: true } });
+
+    const sheets = [];
+    for (const [layoutKey, matches] of REGISTER_PROGRAMS[kind]) {
+      const mine = programs.filter(matches);
+      const children = mine.length
+        ? await prisma.dhis2Child.findMany({
+            where: { AND: [{ deleted: false }, scope, { orgUnitUid: site, programConfigId: { in: mine.map((p) => p.id) }, enrolledAt: { gte: from, lte: to } }] },
+            include: { visits: { where: { deleted: false }, orderBy: { occurredAt: "asc" } } },
+            orderBy: [{ enrolledAt: "asc" }, { patientId: "asc" }],
+          })
+        : [];
+      // One program per sheet in practice; labels of the first serve the sheet.
+      sheets.push({ layoutKey, children, labels: mine[0]?.labels || {}, missing: !mine.length });
+    }
+
+    const fmt = (d) => `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${d.getUTCFullYear()}`;
+    const wb = await buildRegister(kind, { siteName: any.orgUnitName || site, period: `${fmt(from)} to ${fmt(to)}`, sheets });
+    await audit(req, {
+      action: "REGISTER_DOWNLOADED",
+      targetType: "IMPLEMENTATION",
+      target: { id: any.implementationId, name: `${kind} register` },
+      implementationId: any.implementationId,
+      details: { register: kind, site: any.orgUnitName || site, from: req.query.from, to: req.query.to, children: sheets.reduce((n, s) => n + s.children.length, 0) },
+    });
+    const safe = String(any.orgUnitName || site).replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${kind}-register-${safe}-${req.query.from}-to-${req.query.to}.xlsx"`);
+    await wb.xlsx.write(res);
+    return res.end();
+  } catch (err) {
+    return fail(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// A child's visits for the screen: in order, numbered, with the next visit and
+// every recorded field grouped by the sections of the DHIS2 form.
+// ---------------------------------------------------------------------------
+const STAGE_RANK = { ADMISSION: 0, FOLLOW_UP: 1, OTHER: 1, DISCHARGE: 2 };
+const isDone = (v) => ["ACTIVE", "COMPLETED"].includes(String(v.status || "").toUpperCase()) && !!v.occurredAt;
+const whenOf = (v) => (isDone(v) ? v.occurredAt : v.scheduledAt || v.occurredAt);
+
+function visitsForScreen(visits, labels, mapping) {
+  const deNames = labels?.dataElements || {};
+  const stageNames = labels?.stages || {};
+  const roles = mapping?.dataElements || {};
+  // Fields already shown as columns of the visit row (not repeated below it).
+  const inRow = new Set(["weight", "height", "muac", "whz", "oedema", "nutritionStatus", "visitStatus", "nextVisit", "outcome", "sachets", "treatment"].flatMap((r) => roles[r] || []));
+  for (const q of mapping?.quantities || []) inRow.add(q.id);
+  for (const [id, name] of Object.entries(deNames)) if (/^visit number$/i.test(String(name).trim())) inRow.add(id);
+  const visitNumberIds = Object.entries(deNames).filter(([, n]) => /^visit number$/i.test(String(n).trim())).map(([id]) => id);
+
+  // Admission first, discharge last, everything else by date (appointments
+  // included, on their due date).
+  const time = (d) => (d ? new Date(d).getTime() : Number.MAX_SAFE_INTEGER);
+  const ordered = [...visits].sort((a, b) => {
+    const ra = a.stage === "ADMISSION" ? -1 : a.stage === "DISCHARGE" && isDone(a) ? 1 : 0;
+    const rb = b.stage === "ADMISSION" ? -1 : b.stage === "DISCHARGE" && isDone(b) ? 1 : 0;
+    return ra - rb || time(whenOf(a)) - time(whenOf(b)) || (STAGE_RANK[a.stage] ?? 1) - (STAGE_RANK[b.stage] ?? 1);
+  });
+
+  // Visit numbers: one per date of an attended follow-up; 0 when the first is on
+  // the admission day (as the DHIS2 form counts). DHIS2's own number wins.
+  const admissionDay = ordered.find((v) => v.stage === "ADMISSION" && v.occurredAt)?.occurredAt?.getTime();
+  const days = [...new Set(ordered.filter((v) => isDone(v) && v.stage !== "ADMISSION" && v.stage !== "DISCHARGE").map((v) => v.occurredAt.getTime()))].sort((a, b) => a - b);
+  const offset = days.length && admissionDay !== undefined && days[0] <= admissionDay ? 0 : 1;
+
+  return ordered.map((v, i) => {
+    const done = isDone(v);
+    const treatmentVisit = done && v.stage !== "ADMISSION" && v.stage !== "DISCHARGE";
+    const recorded = visitNumberIds.map((id) => v.dataValues?.[id]).find((x) => x !== undefined && x !== null && x !== "");
+    // Next visit: the date given at the visit, else the next appointment or visit after it.
+    let nextVisitDate = v.nextVisitDate;
+    if (treatmentVisit && !nextVisitDate) {
+      const later = ordered.slice(i + 1).find((x) => x.stage !== "ADMISSION" && x.stage !== "DISCHARGE" && whenOf(x) && whenOf(x) > v.occurredAt);
+      nextVisitDate = later ? whenOf(later) : null;
+    }
+    // Fields in the form's sections; values outside them under "Other".
+    const values = v.dataValues || {};
+    const shown = (id) => values[id] !== undefined && values[id] !== null && values[id] !== "" && !inRow.has(id);
+    const field = (id) => ({ name: deNames[id] || id, value: optionName(labels, id, values[id]) });
+    const formSections = labels?.sections?.[v.programStageUid];
+    let sections;
+    if (formSections) {
+      const placed = new Set(formSections.flatMap((x) => x.dataElements));
+      sections = formSections.map((x) => ({ name: x.name, fields: x.dataElements.filter(shown).map(field) }));
+      const extra = Object.keys(values).filter((id) => !placed.has(id) && shown(id));
+      if (extra.length) sections.push({ name: "Other", fields: extra.map(field) });
+    } else {
+      sections = [{ name: "", fields: Object.keys(values).filter(shown).map(field).sort((a, b) => a.name.localeCompare(b.name)) }];
+    }
+    return {
+      ...v,
+      dataValues: undefined,
+      stageName: stageNames[v.programStageUid] || v.stage,
+      done,
+      visitNumber: treatmentVisit ? (recorded !== undefined ? Number(recorded) : days.indexOf(v.occurredAt.getTime()) + offset) : null,
+      nextVisitDate,
+      sections: sections.filter((x) => x.fields.length),
+    };
+  });
+}
+
 router.get("/:id", async (req, res) => {
   try {
     const scope = await childScope(req);
@@ -413,21 +596,11 @@ router.get("/:id", async (req, res) => {
     });
     if (!child) return res.status(404).json({ message: "Child not found" });
     const { labels, mapping, ...program } = child.programConfig;
-    const deNames = labels?.dataElements || {};
-    const stageNames = labels?.stages || {};
     return res.json({
       ...child,
       status: statusOf(child),
       programConfig: program,
-      visits: child.visits.map((v) => ({
-        ...v,
-        stageName: stageNames[v.programStageUid] || v.stage,
-        // Every recorded field with its DHIS2 name, for register comparison.
-        fields: Object.entries(v.dataValues || {})
-          .map(([id, value]) => ({ name: deNames[id] || id, value: optionName(labels, id, value) }))
-          .sort((a, b) => a.name.localeCompare(b.name)),
-        dataValues: undefined,
-      })),
+      visits: visitsForScreen(child.visits, labels, mapping),
       mappingFound: Object.keys(mapping?.dataElements || {}),
     });
   } catch (err) {

@@ -13,9 +13,23 @@ enum UserRole {
   // configuration, and sees all of its data. Cannot reach other countries.
   COUNTRY_ADMIN
   WAREHOUSE_OFFICER
+  // "Facility Staff": works at one site (clinical and facility store).
   FACILITY_OFFICER
+  // Old name of Facility Staff: merged into FACILITY_OFFICER (kept so old
+  // records still read; no longer assigned).
   CLINICIAN
   VIEWER
+  // Several counties of one country: sees their sites' children, outcomes
+  // and stock (read-only).
+  PROGRAM_MANAGER
+  // Several sites and/or a county: same as a programme manager, smaller area.
+  PROGRAM_OFFICER
+  // Several warehouses: sees them all and does the warehouse work at the one
+  // they are working at (User.facilityId).
+  LOGISTICS_MANAGER
+  // Research laboratory (e.g. the USA team): receives sample consignments and
+  // checks the tubes in them. Belongs to a country, no location.
+  RESEARCHER
 }
 
 enum FacilityType {
@@ -170,6 +184,9 @@ model Implementation {
   dhis2Config          Dhis2Config?
   dhis2TrackerPrograms Dhis2TrackerProgram[]
   mapSites             MapSite[]
+  sampleProgram        SampleProgram?
+  samples              Sample[]
+  sampleConsignments   SampleConsignment[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -242,7 +259,9 @@ model Facility {
   facilities  Facility[] @relation("WarehouseFacilities")
 
   // Users assigned to this facility
-  users User[]
+  users     User[]
+  // Users whose area includes this location
+  userAreas UserArea[]
 
   // Boxes currently at this facility
   boxes Box[] @relation("currentFacility")
@@ -263,6 +282,11 @@ model Facility {
   // Shipments / Manifests
   outboundShipments Shipment[] @relation("ShipmentsFromWarehouse")
   inboundShipments  Shipment[] @relation("ShipmentsToFacility")
+
+  // Research samples: consignments packed here / now here, samples now here
+  sampleConsignmentsPacked SampleConsignment[] @relation("SampleConsignmentOrigin")
+  sampleConsignmentsHere   SampleConsignment[] @relation("SampleConsignmentLocation")
+  samplesHere              Sample[]            @relation("SampleLocation")
 
   // Clinical
   caregivers  Caregiver[]
@@ -291,6 +315,7 @@ model County {
 
   implementation Implementation @relation(fields: [implementationId], references: [id])
   locations      Facility[]
+  userAreas      UserArea[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -337,6 +362,13 @@ model User {
   passwordChangedAt  DateTime?
 
   auditLogsPerformed AuditLog[] @relation("AuditActor")
+
+  // Area of a programme manager / officer, logistics manager or viewer:
+  // counties and/or locations (a warehouse reaches every location below it).
+  areas    UserArea[]
+  // Parts of the dashboard a viewer / programme manager / officer may open:
+  // ["LOGISTICS","CLINICAL","OUTCOMES","RESEARCH"]; null = the usual ones.
+  sections Json?
 
   purchaseOrdersCreated PurchaseOrder[]         @relation("PurchaseOrderCreatedBy")
   goodsReceiptsReceived GoodsReceipt[]          @relation("GoodsReceiptReceivedBy")
@@ -1389,4 +1421,142 @@ model MapSite {
 
   @@unique([implementationId, name])
   @@index([implementationId])
+}
+
+// ---------------------------------------------------------------------------
+// Research samples (swabs) tracked from the site to the research laboratory.
+// DHIS2 holds the collection (sample number, swab type, child); Anchor holds
+// the chain of custody: received at the field base, packed into a
+// consignment, sent to the main warehouse (Juba), shipped to the laboratory,
+// received there and each tube checked.
+// ---------------------------------------------------------------------------
+
+// The DHIS2 program and fields the samples are read from (one per country).
+// `mapping`: { stageId, samples: [{ type, numberDe, timeDe }], studyIdAttr, patientIdAttr }.
+model SampleProgram {
+  id               String    @id @default(cuid())
+  implementationId String    @unique
+  programId        String
+  programName      String?
+  enabled          Boolean   @default(false)
+  mapping          Json
+  pullCursor       DateTime?
+  lastPullAt       DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  implementation Implementation @relation(fields: [implementationId], references: [id])
+}
+
+model Sample {
+  id                String    @id @default(cuid())
+  implementationId  String
+  // The number on the tube (scanned).
+  barcode           String
+  // NASAL / RECTAL (from the DHIS2 field the number was entered in).
+  swabType          String?
+  // False while a tube scanned in Anchor has not come from DHIS2 yet.
+  inDhis2           Boolean   @default(false)
+  dhis2EventUid     String?
+  trackedEntityUid  String?
+  orgUnitUid        String?
+  orgUnitName       String?
+  studyId           String?
+  patientId         String?
+  collectedAt       DateTime?
+  // COLLECTED, AT_BASE, PACKED, TO_JUBA, AT_JUBA, TO_LAB, ARRIVED, MISSING
+  status            String    @default("COLLECTED")
+  consignmentId     String?
+  currentLocationId String?
+  receivedAtBaseAt  DateTime?
+  labCheckedAt      DateTime?
+  dhis2UpdatedAt    DateTime?
+  deleted           Boolean   @default(false)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  implementation  Implementation     @relation(fields: [implementationId], references: [id])
+  consignment     SampleConsignment? @relation(fields: [consignmentId], references: [id])
+  currentLocation Facility?          @relation("SampleLocation", fields: [currentLocationId], references: [id])
+  events          SampleEvent[]
+
+  @@unique([implementationId, barcode])
+  @@index([consignmentId])
+  @@index([status])
+  @@index([orgUnitUid])
+  @@index([studyId])
+  @@index([patientId])
+}
+
+model SampleConsignment {
+  id                String    @id @default(cuid())
+  implementationId  String
+  // Printed on the QR label, e.g. SC-ALEK-2610-001.
+  code              String    @unique
+  originId          String
+  currentLocationId String?
+  // PACKING, TO_JUBA, AT_JUBA, TO_LAB, AT_LAB, CHECKED
+  status            String    @default("PACKING")
+  // Courier / air waybill number for the shipment to the laboratory.
+  trackingNumber    String?
+  note              String?
+  createdById       String?
+  sentToJubaAt      DateTime?
+  receivedAtJubaAt  DateTime?
+  sentToLabAt       DateTime?
+  receivedAtLabAt   DateTime?
+  checkedAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  implementation  Implementation @relation(fields: [implementationId], references: [id])
+  origin          Facility       @relation("SampleConsignmentOrigin", fields: [originId], references: [id])
+  currentLocation Facility?      @relation("SampleConsignmentLocation", fields: [currentLocationId], references: [id])
+  samples         Sample[]
+  events          SampleEvent[]
+
+  @@index([implementationId, status])
+  @@index([originId])
+}
+
+// Chain of custody: every scan or hand-over, who did it and where.
+model SampleEvent {
+  id               String   @id @default(cuid())
+  implementationId String
+  sampleId         String?
+  consignmentId    String?
+  // RECEIVED_AT_BASE, PACKED, UNPACKED, SENT_TO_JUBA, RECEIVED_AT_JUBA,
+  // SENT_TO_LAB, RECEIVED_AT_LAB, TUBE_CHECKED, TUBE_UNEXPECTED, TUBE_MISSING
+  type             String
+  locationId       String?
+  locationName     String?
+  userId           String?
+  userName         String?
+  note             String?
+  createdAt        DateTime @default(now())
+
+  sample      Sample?            @relation(fields: [sampleId], references: [id], onDelete: Cascade)
+  consignment SampleConsignment? @relation(fields: [consignmentId], references: [id], onDelete: Cascade)
+
+  @@index([sampleId])
+  @@index([consignmentId])
+  @@index([implementationId, createdAt])
+}
+
+// One county or one location in a user's area (see User.areas).
+model UserArea {
+  id         String  @id @default(cuid())
+  userId     String
+  countyId   String?
+  facilityId String?
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  county   County?   @relation(fields: [countyId], references: [id])
+  facility Facility? @relation(fields: [facilityId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([countyId])
+  @@index([facilityId])
 }

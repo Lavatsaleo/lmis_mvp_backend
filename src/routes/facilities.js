@@ -264,6 +264,14 @@ router.get("/", requireAuth, async (req, res) => {
       return res.json(facilities);
     }
 
+    // Programme manager / officer or area viewer: the locations of their area.
+    // (A logistics manager keeps the officer rules: the warehouse they work at.)
+    if (req.user.area && req.user.role === "VIEWER") {
+      const where = { id: { in: req.user.area.locationIds } };
+      if (type) where.type = type;
+      return res.json(await prisma.facility.findMany({ where, orderBy: [{ type: "asc" }, { name: "asc" }] }));
+    }
+
     // WAREHOUSE_OFFICER or VIEWER assigned to a warehouse
     if (req.user.role === "WAREHOUSE_OFFICER" || req.user.role === "VIEWER") {
       if (!req.user.facilityId) return res.json([]);

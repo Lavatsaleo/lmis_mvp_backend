@@ -9,6 +9,7 @@
 const prisma = require("../lib/prisma");
 const client = require("./client");
 const { serverWallNow, wallTime, visitDay, dayAsDate } = require("./sync");
+const { countyResolverFor } = require("../platform/siteCounties");
 
 const OVERLAP_MS = 5 * 60 * 1000;
 const running = new Set();
@@ -49,7 +50,9 @@ const DATA_ELEMENT_ROLES = {
 };
 
 // Mapping format; an older stored mapping is re-detected on the next sync.
-const MAPPING_VERSION = 2;
+// 3: the form's sections (to show fields in the tracker form's order) and one
+//    visit per date.
+const MAPPING_VERSION = 3;
 
 /** Commodity named in a field or answer: RUTF, RUSF, CSB++, SQ-LNS. */
 function commodityOf(text) {
@@ -71,7 +74,8 @@ async function detectMapping(programId) {
     query: {
       fields:
         "id,displayName,programType,programTrackedEntityAttributes[trackedEntityAttribute[id,displayName,optionSet[options[code,displayName]]]]," +
-        "programStages[id,displayName,sortOrder,programStageDataElements[dataElement[id,displayName,valueType,optionSet[options[code,displayName]]]]]",
+        "programStages[id,displayName,sortOrder,programStageSections[displayName,sortOrder,dataElements[id]]," +
+        "programStageDataElements[sortOrder,dataElement[id,displayName,valueType,optionSet[options[code,displayName]]]]]",
     },
   });
   if (p.programType !== "WITH_REGISTRATION") throw new Error(`${p.displayName} is not a tracker program`);
@@ -93,8 +97,17 @@ async function detectMapping(programId) {
   const dataElements = {};
   const deLabels = {};
   const quantities = [];
+  // The form's sections per stage, in the form's order: { stageId: [{ name, dataElements: [ids] }] }.
+  const sections = {};
   for (const st of (p.programStages || []).sort((x, y) => (x.sortOrder || 0) - (y.sortOrder || 0))) {
     stageLabels[st.id] = st.displayName;
+    const inForm = [...(st.programStageDataElements || [])].sort((x, y) => (x.sortOrder || 0) - (y.sortOrder || 0)).map((x) => x.dataElement.id);
+    const formSections = [...(st.programStageSections || [])]
+      .sort((x, y) => (x.sortOrder || 0) - (y.sortOrder || 0))
+      .map((x) => ({ name: String(x.displayName || "").trim(), dataElements: (x.dataElements || []).map((d) => d.id) }));
+    const placed = new Set(formSections.flatMap((x) => x.dataElements));
+    const rest = inForm.filter((id) => !placed.has(id));
+    sections[st.id] = rest.length ? [...formSections, { name: formSections.length ? "Other" : "", dataElements: rest }] : formSections;
     for (const [role, test] of Object.entries(STAGE_ROLES)) if (!stages[role] && test(st.displayName)) stages[role] = st.id;
     for (const { dataElement: d } of st.programStageDataElements || []) {
       deLabels[d.id] = d.displayName;
@@ -114,7 +127,7 @@ async function detectMapping(programId) {
   return {
     program: { id: p.id, name: p.displayName },
     mapping: { version: MAPPING_VERSION, attributes, stages, dataElements, quantities },
-    labels: { attributes: attrLabels, stages: stageLabels, dataElements: deLabels, options },
+    labels: { attributes: attrLabels, stages: stageLabels, dataElements: deLabels, options, sections },
   };
 }
 
@@ -258,7 +271,9 @@ function summarise(mapping, enrollment, visits, dob, ageAttr, labels) {
     admissionType: admission ? visitFromEventValue(admission, mapping, "admissionType", labels) : null,
     outcome: discharge?.outcome || null,
     outcomeDate: discharge?.occurredAt || (String(enrollment.status).toUpperCase() === "COMPLETED" ? dateOnly(enrollment.completedAt) : null),
-    visitCount: treatment.length,
+    // One visit per date: an admission and its first follow-up on the same
+    // day, or a visit entered twice, count once. Appointments do not count.
+    visitCount: new Set(treatment.map((v) => v.occurredAt.getTime())).size,
     lastVisitDate: last?.occurredAt || null,
     nextVisitDate,
     sachetsTotal: treatment.reduce((n, v) => n + (v.sachets || 0), 0),
@@ -345,7 +360,8 @@ async function saveTrackedEntity(config, te, ouCache, siteByOu, stats) {
       orgUnitUid: en.orgUnit,
       orgUnitName: ou.name,
       orgUnitParentName: ou.parent || null,
-      countyName: ou.county || null,
+      // The county the site is assigned to (platform/siteCounties), else DHIS2's.
+      countyName: config.countyOf ? config.countyOf(ou.name, ou.county) : ou.county || null,
       facilityId: siteByOu.get(en.orgUnit) || null,
       ...person,
       ...sum,
@@ -439,6 +455,7 @@ async function syncTrackerProgram(configId, { trigger = "SCHEDULE", fromStart = 
   try {
     const startedAt = await serverWallNow();
     const ouCache = new Map();
+    config = { ...config, countyOf: await countyResolverFor(prisma, config.implementationId) };
     const full = fromStart || !config.pullCursor;
     stats.mode = full ? "full" : "changes";
     if (full) {
